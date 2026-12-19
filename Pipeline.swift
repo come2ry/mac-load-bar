@@ -5,30 +5,25 @@ struct Pipeline: Decodable {
     var generic: Bool { releaseLabel != nil }
     func count(_ i: Int) -> String { waiting(i) < 0 ? "—" : String(waiting(i)) }
     func summary(_ i: Int) -> String {
-        let unit = generic ? (i == 0 ? " PR" : " コミット") : ""
-        let progress = generic ? "" : "   処理中 \(active[i])"
+        let unit = generic ? (i == 0 ? " PR" : " コミット") : " PR"
+        let progress = generic || i == 1 ? "" : "   処理中 \(active[i])"
         return "待ち \(count(i))\(unit)\(progress)   完了 \(completed[i][11])/h"
     }
-    let source: [String]?
     let time, prod, held: Int
     var release: String { releaseLabel ?? "本番配備" }
     let samples, completed: [[Int]]
     let active: [Int]
     let deploying: Bool
-    static func read() -> Pipeline? {
-        let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/MacLoadBar/metrics.json")
-        let config = Bundle.main.url(forResource:"settings", withExtension:"json")
-        guard let data = try? Data(contentsOf: url),
-              let value = try? JSONDecoder().decode(Self.self, from: data),
-              value.active.count == 2, value.completed.count == 2, value.completed.allSatisfy({ $0.count == 12 }),
-              !value.samples.isEmpty, value.samples.allSatisfy({ $0.count == 3 }) else { return nil }
-        if let config {
-            guard let settings = try? Data(contentsOf: config),
-                  let expected = try? JSONDecoder().decode([String].self, from: settings),
-                  expected == value.source else { return nil }
-        } else if value.source != nil && Bundle.main.bundleIdentifier != nil { return nil }
-        return value
+    let links: [String:String]?
+    let status, phase: String?
+    func url(_ key: String) -> URL? {
+        guard let value = links?[key], let url = URL(string:value),
+              url.scheme == "https", url.host == "github.com", url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+    var valid: Bool {
+        active.count == 2 && completed.count == 2 && completed.allSatisfy({ $0.count == 12 })
+        && !samples.isEmpty && samples.allSatisfy({ $0.count == 3 })
     }
     var stale: Bool { Date().timeIntervalSince1970 - Double(time) > 320 }
     func waiting(_ i: Int) -> Int { samples.last![i+1] }
@@ -36,6 +31,19 @@ struct Pipeline: Decodable {
         let f = DateFormatter()
         f.dateFormat = t == prod && time - prod > 86400 ? "M/d HH:mm" : "HH:mm"
         return f.string(from: Date(timeIntervalSince1970: Double(t)))
+    }
+}
+
+struct Profile: Decodable {
+    let key, name: String
+    let failed: Bool
+    let data: Pipeline?
+    static let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/MacLoadBar")
+    static func read() -> [Profile]? {
+        guard let json = try? Data(contentsOf:directory.appendingPathComponent("profiles.json")),
+              let profiles = try? JSONDecoder().decode([Profile].self, from:json),
+              !profiles.isEmpty else { return nil }
+        return profiles
     }
 }
 
@@ -52,6 +60,24 @@ final class PipelineGraph: NSView {
         setAccessibilityLabel([0,1].map { i in
             "\(i == 0 ? "マージ" : data.release) \(data.summary(i))"
         }.joined(separator: "。"))
+    }
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor:.pointingHand)
+    }
+    func link(at pt: NSPoint) -> URL? {
+        guard bounds.contains(pt) else { return nil }
+        let slot = min(11,max(0,Int((pt.x-16)*12/(bounds.width-32))))
+        let merge = pt.y < 124
+        let key = (merge ? "m" : "r") + String(slot)
+        let graph = (70...114).contains(pt.y) || (147...191).contains(pt.y)
+        let fallback = merge ? data.url("merge") : (data.url("job") ?? data.url("release"))
+        return (graph ? data.url(key) : nil) ?? fallback
+    }
+    override func mouseUp(with event: NSEvent) {
+        if let url = link(at:convert(event.locationInWindow, from:nil)) {
+            enclosingMenuItem?.menu?.cancelTracking()
+            NSWorkspace.shared.open(url)
+        }
     }
     required init?(coder: NSCoder) { nil }
     override func draw(_ dirtyRect: NSRect) {
@@ -70,7 +96,7 @@ final class PipelineGraph: NSView {
         let status = failed || data.stale ? "更新停止 · 前回 " : "更新 "
         text(status+data.clock(data.time), left+width, 4, 11, failed || data.stale ? .systemOrange : .secondaryLabelColor, right:true)
         text("━ 待ち", left, 26, 11, .labelColor)
-        text("▰ 完了数 / 時間", left+57, 26)
+        text(data.generic ? "▰ 完了数 / 時間" : "▰ 完了 PR / 時間", left+57, 26)
         text("直近12時間", left+width, 26, right:true)
         for i in 0...1 {
             let color: NSColor = i == 0 ? .systemBlue : .systemTeal
@@ -113,7 +139,7 @@ final class PipelineGraph: NSView {
             text(h == 0 ? "現在" : data.clock(data.time-h*3600), x-(h==0 || h==12 ? 0 : 14), 198, 10, .secondaryLabelColor, right:h==0)
         }
         text(data.generic ? "GitHub" : "保留 \(data.held) 件", left, 220)
-        text(data.deploying ? "本番配備中" : (data.prod == 0 ? "リリース履歴なし" : "前回 "+data.release+" "+data.clock(data.prod)), left+width, 220, 11,
+        text(data.deploying ? (data.generic ? "配備中" : "\(data.phase ?? "配備中") 1回 · 対象 \(data.active[1]) PR") : (data.prod == 0 ? "リリース履歴なし" : "前回 "+data.release+" "+data.clock(data.prod)), left+width, 220, 11,
              data.deploying ? .systemTeal : .secondaryLabelColor, .medium, right:true)
     }
 }

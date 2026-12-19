@@ -1,0 +1,6 @@
+[
+  {"repo":"cli/cli", "release":{"type":"releases","tag":"^v[0-9]"}},
+  {"repo":"example/api", "branch":"main", "label":"merge-ready",
+   "release":{"type":"workflow","workflow":"deploy.yml","event":"push","title":"^Production","job":"^deploy-prod$"}},
+  {"repo":"example/web", "release":{"type":"deployment","environment":"production"}}
+]

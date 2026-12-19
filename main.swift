@@ -95,9 +95,18 @@ func heaviest(_ limit: Int) -> [(name: String, count: Int, cpu: Double)] {
         item.autosaveName = "load"
         return item
     }()
-    private var pipeline = Pipeline.read()
+    private var profiles = Profile.read() ?? []
+    private var selected: Profile? {
+        let key = UserDefaults.standard.string(forKey:"profile")
+        return profiles.first { $0.key == key } ?? profiles.first
+    }
+    private var pipeline: Pipeline? {
+        guard let data = selected?.data, data.valid else { return nil }
+        return data
+    }
+    private var failed: Bool { configError || selected?.failed == true }
+    private var configError = false
     private var refreshing = false
-    private var failed = false
     private var nextRefresh = Date.distantPast
     private func refresh() {
         guard !refreshing, Date() >= nextRefresh,
@@ -115,11 +124,11 @@ func heaviest(_ limit: Int) -> [(name: String, count: Int, cpu: Double)] {
                 task.waitUntilExit()
                 ok = task.terminationStatus == 0
             } catch { NSLog("集計の起動に失敗 %@", error.localizedDescription) }
-            let result = ok ? Pipeline.read() : nil
+            let result = ok ? Profile.read() : nil
             DispatchQueue.main.async {
                 self.refreshing = false
-                self.failed = result == nil
-                if let result { self.pipeline = result }
+                self.configError = result == nil
+                if let result { self.profiles = result }
                 self.shown = ""
             }
         }
@@ -158,19 +167,21 @@ func heaviest(_ limit: Int) -> [(name: String, count: Int, cpu: Double)] {
             String(format: "CPU %.0f%%", (load.cpu * 20).rounded() * 5),
             String(format: "待ち %.1f倍", (load.queue * 2).rounded() / 2),
         ]
+        let menuNeedsRefresh = item.menu?.highlightedItem?.submenu == nil
         let warning = failed || pipeline?.stale == true
         let extra = ["M", "R"].enumerated().map { i, key in
             guard let pipeline else { return key + " —" }
-            return "\(key) \(pipeline.count(i))  \(pipeline.completed[i][11])/h"
+            let signal = i == 1 && pipeline.deploying ? "▶" : " "
+            return "\(key)\(signal)\(pipeline.count(i))  \(pipeline.completed[i][11])/h"
         }
         let text = (lines + extra).joined(separator: " ") + (warning ? " !" : "")
-        item.button?.toolTip = "M マージ / R \(pipeline?.release ?? "リリース")\n待ち件数・直近60分の完了数・12時間の推移" + (warning ? "\n更新停止" : "")
+        item.button?.toolTip = (selected?.name ?? "GitHub") + "\nM マージ / R \(pipeline?.release ?? "リリース")\n待ち件数・直近60分の完了数・12時間の推移" + (warning ? "\n更新停止" : "")
         if text != shown {
             shown = text
             item.button?.image = picture(lines + extra, color, warning)
             item.button?.setAccessibilityLabel("Mac の負荷 " + text)
         }
-        if open { fill() }
+        if open && menuNeedsRefresh { fill() }
     }
 
     /// 2 段の小さな文字。幅を取ると、メニューバーの「«」に隠れる。
@@ -245,13 +256,48 @@ func heaviest(_ limit: Int) -> [(name: String, count: Int, cpu: Double)] {
             ])
             menu.addItem(row)
         }
+        func action(_ title:String, _ selector:Selector, _ value:Any? = nil, in parent:NSMenu) -> NSMenuItem {
+            let item = NSMenuItem(title:title,action:selector,keyEquivalent:"")
+            item.target = self
+            item.representedObject = value
+            parent.addItem(item)
+            return item
+        }
+        if profiles.count > 1 {
+            let choice = NSMenuItem(title:"リポジトリ · \(selected?.name ?? "")",action:nil,keyEquivalent:"")
+            let list = NSMenu()
+            for profile in profiles {
+                let totals: String = profile.data.flatMap { $0.valid ? "    M \($0.count(0)) · R \($0.count(1))" : nil } ?? ""
+                let row = action(profile.name + totals + (profile.failed ? " ⚠" : ""), #selector(selectProfile(_:)), profile.key, in:list)
+                row.state = profile.key == selected?.key ? .on : .off
+            }
+            choice.submenu = list
+            menu.addItem(choice)
+        }
         if let pipeline {
             let chart = NSMenuItem()
             chart.view = PipelineGraph(pipeline, failed:failed)
             menu.addItem(chart)
+            if let url = pipeline.url("job") ?? pipeline.url("release"), let status = pipeline.status {
+                _ = action("↗  " + String(status.prefix(32)), #selector(openLink(_:)), url, in:menu)
+            }
+            let sources = NSMenu()
+            for (key,title) in [("merge","マージ候補"),("merged","マージ済みのPR"),("release","リリース記録"),
+                                ("job","配備ジョブ"),("latest","直近の本番配備成功"),("diff",pipeline.deploying && !pipeline.generic ? "配備対象の差分" : "未リリースの差分"),("waiting","次回配備の差分")] {
+                if let url = pipeline.url(key) { _ = action(title,#selector(openLink(_:)),url,in:sources) }
+            }
+            if sources.numberOfItems > 0 {
+                let links = NSMenuItem(title:"GitHub で確認",action:nil,keyEquivalent:"")
+                links.submenu = sources
+                menu.addItem(links)
+            }
         } else {
             line("GitHub", failed ? "更新失敗" : "集計中…")
         }
+        menu.addItem(.separator())
+        if configError { line("設定・更新エラー", "設定を確認してください", color:.systemOrange) }
+        _ = action("設定ファイルを開く…",#selector(settings),in:menu)
+        _ = action("今すぐ更新",#selector(forceRefresh),in:menu)
         menu.addItem(.separator())
         let giga = { (bytes: Double) in String(format: "%.1f GB", bytes / 1_073_741_824) }
         let state = load.queue > 2 ? "とても混んでいます" : load.queue > 1 ? "混んでいます" : "余裕があります"
@@ -273,6 +319,26 @@ func heaviest(_ limit: Int) -> [(name: String, count: Int, cpu: Double)] {
         let monitor = NSMenuItem(title: "アクティビティモニタを開く", action: #selector(openMonitor), keyEquivalent: "")
         let quit = NSMenuItem(title: "終了（次のログインで再び始まります）", action: #selector(quit), keyEquivalent: "")
         for button in [monitor, quit] { button.target = self; menu.addItem(button) }
+    }
+
+    @objc private func selectProfile(_ sender:NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        UserDefaults.standard.set(key,forKey:"profile")
+        shown = ""
+        update()
+    }
+    @objc private func openLink(_ sender:NSMenuItem) {
+        if let url = sender.representedObject as? URL { NSWorkspace.shared.open(url) }
+    }
+    @objc private func settings() {
+        let file = Profile.directory.appendingPathComponent("settings.json")
+        if let editor = NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.apple.TextEdit") {
+            NSWorkspace.shared.open([file],withApplicationAt:editor,configuration:NSWorkspace.OpenConfiguration(), completionHandler:nil)
+        } else { NSWorkspace.shared.open(file) }
+    }
+    @objc private func forceRefresh() {
+        nextRefresh = .distantPast
+        refresh()
     }
 
     @objc private func openMonitor() {
