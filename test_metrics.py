@@ -68,4 +68,10 @@ class Profiles(unittest.TestCase):
         api.side_effect = [[dict(id=11,sha="a"*40)], [dict(state="failure")]]
         links = {}
         self.assertEqual(metrics.releases("o/r","main",dict(type="deployment",environment="prod"),0,links),(-1,[],0))
-        self.assertEqual(links["state"],"配備失敗")
+        self.assertEqual(links["state"],"リリース失敗")
+
+    def test_rolling_intervals_and_incomplete_history(self):
+        now = 3000000
+        events = [(now - x, n) for x, n in [(0,1),(3600,2),(86400,3),(604800,4),(2592000,9)]]
+        self.assertEqual(metrics.periods(events, now), [1,3,6,10])
+        self.assertEqual(metrics.periods(events, now, now-86400), [1,3,None,None])

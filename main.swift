@@ -247,14 +247,27 @@ func heaviest(_ limit: Int) -> [(name: String, count: Int, cpu: Double)] {
         guard let menu = item.menu else { return }
         menu.removeAllItems()
         func line(_ left: String, _ right: String, color: NSColor = .labelColor) {
-            let style = NSMutableParagraphStyle()
-            style.tabStops = [NSTextTab(textAlignment: .right, location: 290)]
             let row = NSMenuItem()
-            row.attributedTitle = NSAttributedString(string: "\(left)\t\(right)", attributes: [
-                .paragraphStyle: style, .foregroundColor: color,
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular),
-            ])
+            let view = NSView(frame:NSRect(x:0,y:0,width:348,height:24))
+            view.autoresizingMask = [.width]
+            for (title, trailing) in [(right,true),(left,false)] {
+                let label = NSTextField(labelWithString:title)
+                label.font = .monospacedDigitSystemFont(ofSize:13,weight:.regular)
+                label.textColor = color
+                label.sizeToFit()
+                let x = trailing ? view.bounds.width-16-label.frame.width : 16
+                label.setFrameOrigin(NSPoint(x:x,y:(24-label.frame.height)/2))
+                label.autoresizingMask = trailing ? [.minXMargin] : [.maxXMargin]
+                view.addSubview(label)
+            }
+            row.view = view
             menu.addItem(row)
+        }
+        func short(_ value: String, width: CGFloat) -> String {
+            let attrs: [NSAttributedString.Key:Any] = [.font:NSFont.menuFont(ofSize:14)]
+            var text = value
+            while !text.isEmpty && (text as NSString).size(withAttributes:attrs).width > width { text.removeLast() }
+            return text == value ? text : text+"…"
         }
         func action(_ title:String, _ selector:Selector, _ value:Any? = nil, in parent:NSMenu) -> NSMenuItem {
             let item = NSMenuItem(title:title,action:selector,keyEquivalent:"")
@@ -264,7 +277,7 @@ func heaviest(_ limit: Int) -> [(name: String, count: Int, cpu: Double)] {
             return item
         }
         if profiles.count > 1 {
-            let choice = NSMenuItem(title:"リポジトリ · \(selected?.name ?? "")",action:nil,keyEquivalent:"")
+            let choice = NSMenuItem(title:short("リポジトリ · \(selected?.name ?? "")", width:255),action:nil,keyEquivalent:"")
             let list = NSMenu()
             for profile in profiles {
                 let totals: String = profile.data.flatMap { $0.valid ? "    M \($0.count(0)) · R \($0.count(1))" : nil } ?? ""
@@ -278,12 +291,14 @@ func heaviest(_ limit: Int) -> [(name: String, count: Int, cpu: Double)] {
             let chart = NSMenuItem()
             chart.view = PipelineGraph(pipeline, failed:failed)
             menu.addItem(chart)
-            if let url = pipeline.url("job") ?? pipeline.url("release"), let status = pipeline.status {
-                _ = action("↗  " + String(status.prefix(32)), #selector(openLink(_:)), url, in:menu)
+            if let url = pipeline.url("job") ?? pipeline.url("release"), let rawStatus = pipeline.status {
+                let status = rawStatus.replacingOccurrences(of:"配備",with:"リリース")
+                let row = action("↗  " + short(status,width:240), #selector(openLink(_:)), url, in:menu)
+                row.toolTip = status
             }
             let sources = NSMenu()
             for (key,title) in [("merge","マージ候補"),("merged","マージ済みのPR"),("release","リリース記録"),
-                                ("job","配備ジョブ"),("latest","直近の本番配備成功"),("diff",pipeline.deploying && !pipeline.generic ? "配備対象の差分" : "未リリースの差分"),("waiting","次回配備の差分")] {
+                                ("job","リリースジョブ"),("latest","直近のリリース成功記録"),("diff",pipeline.deploying && !pipeline.generic ? "リリース対象の差分" : "未リリースの差分"),("waiting","次回リリースの差分")] {
                 if let url = pipeline.url(key) { _ = action(title,#selector(openLink(_:)),url,in:sources) }
             }
             if sources.numberOfItems > 0 {
@@ -311,14 +326,28 @@ func heaviest(_ limit: Int) -> [(name: String, count: Int, cpu: Double)] {
         menu.addItem(.separator())
         menu.addItem(.sectionHeader(title: "重いプログラム（100% = 1 コア分）"))
         if let programs {
-            for program in programs {
-                line(program.count > 1 ? "\(program.name) ×\(program.count)" : program.name, String(format: "%.0f%%", program.cpu))
+            for program in programs.prefix(4) {
+                line(short(program.count > 1 ? "\(program.name) ×\(program.count)" : program.name,width:222), String(format: "%.0f%%", program.cpu))
+            }
+            if programs.count > 4 {
+                let more = NSMenuItem(title:"ほかのプログラム",action:nil,keyEquivalent:"")
+                let list = NSMenu()
+                for p in programs.dropFirst(4) {
+                    let name = p.count > 1 ? "\(p.name) ×\(p.count)" : p.name
+                    list.addItem(withTitle:name + String(format:"   %.0f%%",p.cpu),action:nil,keyEquivalent:"")
+                }
+                more.submenu = list
+                menu.addItem(more)
             }
         } else { line("調べています…", "") }
         menu.addItem(.separator())
         let monitor = NSMenuItem(title: "アクティビティモニタを開く", action: #selector(openMonitor), keyEquivalent: "")
         let quit = NSMenuItem(title: "終了（次のログインで再び始まります）", action: #selector(quit), keyEquivalent: "")
         for button in [monitor, quit] { button.target = self; menu.addItem(button) }
+        let width = menu.size.width
+        for view in menu.items.compactMap({ $0.view }) {
+            view.setFrameSize(NSSize(width:width,height:view.frame.height))
+        }
     }
 
     @objc private func selectProfile(_ sender:NSMenuItem) {

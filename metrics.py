@@ -36,6 +36,14 @@ def bins(events, now):
     return values
 
 
+WINDOWS = (3600, 86400, 604800, 2592000)
+
+
+def periods(events, now, oldest=None):
+    return [None if oldest is not None and oldest > now-span else
+            sum(n for t,n in events if now-span < t <= now) for span in WINDOWS]
+
+
 def pull_requests(repo, branch, now, filters):
     query = f'repo:{repo} is:pr base:"{branch}" '
 
@@ -57,7 +65,12 @@ def pull_requests(repo, branch, now, filters):
             break
     else:
         raise ValueError("GitHub検索上限を超えました")
-    return waiting, [(t, 1) for t in merged.values()]
+    events = [(t, 1) for t in merged.values()]
+    counts = [periods(events, now)[0]]
+    for duration in WINDOWS[1:]:
+        start = dt.datetime.fromtimestamp(now-duration, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        counts.append(search("is:merged merged:>" + start, 1)["total_count"])
+    return waiting, events, counts
 
 
 def validate(items):
@@ -104,6 +117,8 @@ def records_for(repo, branch, rule, now, links):
         if rule.get("event"):
             args["event"] = rule["event"]
         runs = api(prefix+"actions/workflows/"+workflow+"/runs?"+urlencode(args))["workflow_runs"]
+        if len(runs)==100:
+            links["coverage"] = stamp(runs[-1]["created_at"])
         for run in runs:
             match = re.search(rule.get("title",""), run.get("display_title",""))
             if not match:
@@ -134,20 +149,23 @@ def records_for(repo, branch, rule, now, links):
                 jobs = api(prefix+f'actions/runs/{run["id"]}/jobs?per_page=100')["jobs"]
                 if not any(j["conclusion"]=="success" and re.search(rule["job"],j["name"]) for j in jobs):
                     continue
-            links.setdefault("state","配備成功")
+            links.setdefault("state","リリース成功")
             t = stamp(run["updated_at"])
             records.append((t,sha,web+"/actions/runs/"+str(run["id"])))
-            if t < now-HORIZON:
+            if t < now-WINDOWS[-1]:
                 break
     elif kind == "deployment":
         env = rule["environment"]
         links["release"] = web+"/deployments/"+quote(env,safe="")
-        for dep in api(prefix+"deployments?"+urlencode(dict(environment=env,per_page=100))):
+        deployments = api(prefix+"deployments?"+urlencode(dict(environment=env,per_page=100)))
+        if len(deployments)==100:
+            links["coverage"] = stamp(deployments[-1]["created_at"])
+        for dep in deployments:
             statuses = api(prefix+f'deployments/{dep["id"]}/statuses?per_page=100')
             if statuses and "state" not in links:
                 state = statuses[0]
-                labels = {"in_progress":"配備中","queued":"配備待ち","pending":"配備待ち",
-                          "failure":"配備失敗","error":"配備エラー","success":"配備成功"}
+                labels = {"in_progress":"リリース中","queued":"リリース待ち","pending":"リリース待ち",
+                          "failure":"リリース失敗","error":"リリースエラー","success":"リリース成功"}
                 if state["state"] in labels:
                     links["state"] = labels[state["state"]]
                     url = state.get("log_url") or ""
@@ -158,7 +176,7 @@ def records_for(repo, branch, rule, now, links):
                 t = stamp(state["created_at"])
                 url = state.get("log_url") or ""
                 records.append((t,dep["sha"],url if url.startswith(web+"/") else web+"/commit/"+dep["sha"]))
-                if t < now-HORIZON:
+                if t < now-WINDOWS[-1]:
                     break
     elif kind == "file":
         for row in json.loads(Path(rule["path"]).expanduser().read_text()):
@@ -167,7 +185,10 @@ def records_for(repo, branch, rule, now, links):
             records.append((stamp(row["time"]),row["sha"],web+"/commit/"+row["sha"]))
     else:
         links["release"] = web+"/releases"
-        for r in api(prefix+"releases?per_page=100"):
+        releases_list = api(prefix+"releases?per_page=100")
+        if len(releases_list)==100:
+            links["coverage"] = stamp(releases_list[-1]["created_at"])
+        for r in releases_list:
             if r["draft"] or (r["prerelease"] and not rule.get("include_prereleases")) or not r["published_at"]:
                 continue
             tag = r["tag_name"]
@@ -180,6 +201,9 @@ def releases(repo, branch, rule, now, links=None):
     if links is None:
         links = {}
     records = records_for(repo,branch,rule,now,links)
+    links["counts"] = periods([(t,1) for t,_,_ in records],now,links.pop("coverage",None))
+    if rule.get("type")=="none":
+        links["counts"] = [None]*4
     if not records:
         return -1, [], 0
     links["release"] = records[0][2]
@@ -216,15 +240,15 @@ def measure(profile, previous, now):
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         prs = pool.submit(pull_requests,repo,branch,now,filters)
         rw,done,prod = releases(repo,branch,profile.get("release",{}),now,links)
-        mw,merged = prs.result()
+        mw,merged,counts = prs.result()
     for i in range(12):
         start = now-(12-i)*3600
         times = [dt.datetime.fromtimestamp(t,dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") for t in (start+1,start+3600)]
         links["m"+str(i)] = pulls("is:merged merged:"+"..".join(times))
     samples = [s for s in previous.get("samples",[]) if 0 < now-s[0] <= HORIZON]+[[now,mw,rw]]
     state = links.pop("state",None)
-    return dict(status=state,title=profile.get("name",repo),releaseLabel="リリース",links=links,
-                time=now,samples=samples,active=[0,0],held=0,deploying=bool(state and state.startswith(("実行中","配備中"))),
+    return dict(periods=[counts,links.pop("counts")],status=state,title=profile.get("name",repo),releaseLabel="リリース",links=links,
+                time=now,samples=samples,active=[0,0],held=0,deploying=bool(state and state.startswith(("実行中","リリース中"))),
                 prod=prod,completed=[bins(merged,now),bins(done,now)])
 
 

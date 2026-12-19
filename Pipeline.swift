@@ -9,8 +9,13 @@ struct Pipeline: Decodable {
         let progress = generic || i == 1 ? "" : "   処理中 \(active[i])"
         return "待ち \(count(i))\(unit)\(progress)   完了 \(completed[i][11])/h"
     }
+    let periods: [[Int?]]?
+    var totals: [[Int?]] {
+        guard let periods, (2...3).contains(periods.count), periods.allSatisfy({ $0.count==4 }) else { return [] }
+        return periods
+    }
     let time, prod, held: Int
-    var release: String { releaseLabel ?? "本番配備" }
+    var release: String { releaseLabel ?? "リリース" }
     let samples, completed: [[Int]]
     let active: [Int]
     let deploying: Bool
@@ -54,7 +59,8 @@ final class PipelineGraph: NSView {
     init(_ data: Pipeline, failed: Bool) {
         self.data = data
         self.failed = failed
-        super.init(frame: NSRect(x: 0, y: 0, width: 336, height: 245))
+        super.init(frame: NSRect(x: 0, y: 0, width: 348, height: data.totals.isEmpty ? 245 : 265 + CGFloat(data.totals.count)*19))
+        autoresizingMask = [.width]
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
         setAccessibilityLabel([0,1].map { i in
@@ -66,6 +72,11 @@ final class PipelineGraph: NSView {
     }
     func link(at pt: NSPoint) -> URL? {
         guard bounds.contains(pt) else { return nil }
+        if pt.y >= 243 {
+            let row = Int((pt.y-263)/19)
+            guard pt.y>=263, row<data.totals.count else { return nil }
+            return data.url(row==0 ? "merged" : "latest") ?? data.url("release")
+        }
         let slot = min(11,max(0,Int((pt.x-16)*12/(bounds.width-32))))
         let merge = pt.y < 124
         let key = (merge ? "m" : "r") + String(slot)
@@ -92,7 +103,7 @@ final class PipelineGraph: NSView {
             color.setFill()
             NSBezierPath(roundedRect: NSRect(x:x, y:y, width:w, height:h), xRadius:r, yRadius:r).fill()
         }
-        text(String((data.title ?? "GitHub").prefix(22)), left, 3, 13, .labelColor, .bold)
+        text(String((data.title ?? "GitHub").prefix(18)), left, 3, 13, .labelColor, .bold)
         let status = failed || data.stale ? "更新停止 · 前回 " : "更新 "
         text(status+data.clock(data.time), left+width, 4, 11, failed || data.stale ? .systemOrange : .secondaryLabelColor, right:true)
         text("━ 待ち", left, 26, 11, .labelColor)
@@ -139,7 +150,25 @@ final class PipelineGraph: NSView {
             text(h == 0 ? "現在" : data.clock(data.time-h*3600), x-(h==0 || h==12 ? 0 : 14), 198, 10, .secondaryLabelColor, right:h==0)
         }
         text(data.generic ? "GitHub" : "保留 \(data.held) 件", left, 220)
-        text(data.deploying ? (data.generic ? "配備中" : "\(data.phase ?? "配備中") 1回 · 対象 \(data.active[1]) PR") : (data.prod == 0 ? "リリース履歴なし" : "前回 "+data.release+" "+data.clock(data.prod)), left+width, 220, 11,
+        text(data.deploying ? (data.generic ? "リリース中" : "\(data.phase ?? "リリース中") 1回 · 対象 \(data.active[1]) PR") : (data.prod == 0 ? "リリース履歴なし" : "前回 "+data.release+" "+data.clock(data.prod)), left+width, 220, 11,
              data.deploying ? .systemTeal : .secondaryLabelColor, .medium, right:true)
+        if !data.totals.isEmpty {
+            rect(left,243,width,0.5,.separatorColor)
+            let labels = data.totals.count == 3 ? ["マージ PR","リリース PR","リリース回数"] : ["マージ PR","リリース回数"]
+            let positions = (1...4).map { left + 84 + (width-84)*CGFloat($0)/4 }
+            text("直近の実績",left,247,11,.secondaryLabelColor,.semibold)
+            for (j,title) in ["1時間","24時間","7日","30日"].enumerated() {
+                text(title,positions[j],247,11,.secondaryLabelColor,.medium,right:true)
+            }
+            for (i,row) in data.totals.enumerated() {
+                let y = CGFloat(264+i*19)
+                let color: NSColor = i==0 ? .systemBlue : .systemTeal
+                rect(left,y+4,3,9,color,1.5)
+                text(labels[i],left+8,y,11,.labelColor,.medium)
+                for (j,n) in row.enumerated() {
+                    text(n.map(String.init) ?? "—",positions[j],y,12,.labelColor,.semibold,right:true)
+                }
+            }
+        }
     }
 }
